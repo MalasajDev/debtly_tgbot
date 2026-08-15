@@ -1,0 +1,1 @@
+"""Shared cash Telegram bot."""

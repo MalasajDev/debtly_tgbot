@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "debtly"
+version = "0.1.0"
+description = "Telegram bot for tracking personal and group debts"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.22,<4",
+    "asyncpg-lite>=0.3.1.2",
+    "structlog>=25.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=1.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.setuptools]
+packages = ["bot"]

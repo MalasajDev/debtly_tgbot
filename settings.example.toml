@@ -1,0 +1,11 @@
+[bot]
+token = "PASTE_BOT_TOKEN_HERE"
+# privacy_policy_url = "https://telegra.ph/Debtly-Privacy-Policy"
+
+[database]
+# Local PostgreSQL or the Supabase connection string from Connect → Direct connection.
+# Keep sslmode=require for Supabase.
+url = "postgresql+asyncpg://postgres:password@localhost:5432/shared_cash"
+
+[logging]
+level = "INFO"
