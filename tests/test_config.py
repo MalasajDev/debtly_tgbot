@@ -1,4 +1,5 @@
 from pathlib import Path
+import importlib
 
 from bot.config import load_settings
 
@@ -42,3 +43,9 @@ def test_load_settings_reads_render_environment_without_toml(tmp_path: Path, mon
     assert settings.database_url == "postgresql://render/debts"
     assert settings.log_level == "WARNING"
     assert settings.privacy_policy_url == "https://telegra.ph/Debtly-Privacy-Policy"
+
+
+def test_root_entrypoint_exposes_bot_main() -> None:
+    entrypoint = importlib.import_module("main")
+
+    assert callable(entrypoint.main)
