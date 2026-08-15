@@ -45,7 +45,7 @@ bot/
   assets/         Bot welcome image
 tests/            Automated test suite
 docs/             Privacy policy and project notes
-Procfile          Pella process command
+Procfile          Render web-service command
 ```
 
 ## 🚀 Local Setup
