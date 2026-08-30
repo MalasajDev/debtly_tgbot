@@ -10,7 +10,7 @@ from aiogram.types import BotCommand
 from bot.config import load_settings
 from bot.db.database import close_database, create_database
 from bot.db.repositories import DebtRepository, GroupMemberRepository, UserRepository
-from bot.handlers.debts import router as debts_router
+from bot.handlers.debts import cancel_reminders, router as debts_router
 from bot.handlers.start import router as start_router
 from bot.logging_config import configure_logging
 from bot.middlewares.database import DatabaseMiddleware
@@ -69,6 +69,7 @@ async def main() -> None:
     finally:
         health_server.close()
         await health_server.wait_closed()
+        await cancel_reminders()
         await bot.session.close()
         await close_database(database)
 

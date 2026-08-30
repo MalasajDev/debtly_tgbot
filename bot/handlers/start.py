@@ -18,6 +18,7 @@ logger = structlog.get_logger()
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 START_IMAGE_PATH = PROJECT_ROOT / "bot" / "assets" / "debtly-start.png"
 POLICY_PATH = PROJECT_ROOT / "docs" / "privacy-policy.md"
+POLICY_TEXT = POLICY_PATH.read_text(encoding="utf-8")
 START_CAPTION = (
     "Debtly помогает учитывать личные и групповые долги: добавляйте записи, "
     "смотрите баланс и отмечайте оплату."
@@ -46,9 +47,8 @@ async def start(message: Message, users: UserRepository, settings: Settings) -> 
 
 @router.message(Command("privacy"))
 async def privacy(message: Message) -> None:
-    policy = POLICY_PATH.read_text(encoding="utf-8")
-    for index in range(0, len(policy), 4096):
-        await message.answer(policy[index : index + 4096])
+    for index in range(0, len(POLICY_TEXT), 4096):
+        await message.answer(POLICY_TEXT[index : index + 4096])
 
 
 @router.callback_query(F.data == "register")

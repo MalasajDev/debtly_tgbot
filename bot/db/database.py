@@ -99,6 +99,18 @@ async def create_database(database_url: str) -> DatabaseManager:
                 """
             )
         )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_debts_unpaid_debtor "
+                "ON debts (debtor_id) WHERE is_paid = FALSE"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_debts_unpaid_creditor "
+                "ON debts (creditor_id) WHERE is_paid = FALSE"
+            )
+        )
     return database
 
 

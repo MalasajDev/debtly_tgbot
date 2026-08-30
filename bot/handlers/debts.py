@@ -28,6 +28,7 @@ router = Router()
 logger = structlog.get_logger()
 GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
 REMINDER_DELAYS = {1800: "30 минут", 3600: "1 час", 86400: "1 день", 259200: "3 дня"}
+DELIVERY_CONCURRENCY = 10
 reminder_tasks: set[asyncio.Task[None]] = set()
 GROUP_HELP_TEXT = "\n".join(
     [
@@ -49,6 +50,16 @@ async def restore_menu(message: Message, text: str) -> None:
     await message.answer(text, reply_markup=MENU_KEYBOARD)
 
 
+async def find_users_by_ids(
+    users: UserRepository, user_ids: list[object]
+) -> dict[object, dict[str, object]]:
+    batch_finder = getattr(users, "find_by_ids", None)
+    if batch_finder is not None:
+        return await batch_finder(user_ids)
+    found = await asyncio.gather(*(users.find_by_id(user_id) for user_id in dict.fromkeys(user_ids)))
+    return {user["id"] if "id" in user else user_id: user for user_id, user in zip(dict.fromkeys(user_ids), found) if user}
+
+
 async def send_debt_list(
     message: Message, users: UserRepository, debts: DebtRepository, with_payment_button: bool = True
 ) -> None:
@@ -65,9 +76,10 @@ async def send_debt_list(
         return
     totals: dict[str, Decimal] = defaultdict(Decimal)
     lines = ["📋 Ваши непогашенные долги:"]
+    creditors = await find_users_by_ids(users, [debt["creditor_id"] for debt in unpaid])
     for debt in unpaid:
         totals[str(debt["currency"])] += Decimal(str(debt["amount"]))
-        creditor = await users.find_by_id(debt["creditor_id"])
+        creditor = creditors.get(debt["creditor_id"])
         label = f"@{creditor['username']}" if creditor and creditor.get("username") else "пользователя"
         lines.append(f"• {debt['amount']} {debt['currency']} от {label}")
     lines.append("\n💰 Итого: " + ", ".join(f"{total} {currency}" for currency, total in totals.items()))
@@ -118,9 +130,10 @@ async def show_payment_creditors(
     if not by_creditor:
         await callback.answer("🎉 У вас нет непогашенных долгов!", show_alert=True)
         return
+    creditors = await find_users_by_ids(users, list(by_creditor))
     await callback.answer()
     for creditor_id, creditor_debts in by_creditor.items():
-        creditor = await users.find_by_id(creditor_id)
+        creditor = creditors.get(creditor_id)
         if creditor is None:
             continue
         lines = [f"💸 Долги для {creditor_label(creditor)}:"]
@@ -173,21 +186,28 @@ async def send_reminders_for_creditor(
     for debt in unpaid:
         by_debtor[debt["debtor_id"]].append(debt)
 
-    delivered = 0
-    for debtor_id, debtor_debts in by_debtor.items():
-        debtor = await users.find_by_id(debtor_id)
+    debtors = await find_users_by_ids(users, list(by_debtor))
+    semaphore = asyncio.Semaphore(DELIVERY_CONCURRENCY)
+
+    async def deliver(debtor_id: object, debtor_debts: list[dict[str, object]]) -> bool:
+        debtor = debtors.get(debtor_id)
         if debtor is None:
-            continue
+            return False
         try:
-            await bot.send_message(
-                chat_id=int(debtor["telegram_id"]),
-                text=format_reminder_text(creditor, debtor_debts),
-            )
+            async with semaphore:
+                await bot.send_message(
+                    chat_id=int(debtor["telegram_id"]),
+                    text=format_reminder_text(creditor, debtor_debts),
+                )
         except TelegramAPIError:
             logger.warning("reminder_delivery_failed", debtor_telegram_id=debtor["telegram_id"])
-            continue
-        delivered += 1
-    return delivered
+            return False
+        return True
+
+    results = await asyncio.gather(
+        *(deliver(debtor_id, debtor_debts) for debtor_id, debtor_debts in by_debtor.items())
+    )
+    return sum(results)
 
 
 async def delayed_reminder(
@@ -203,6 +223,15 @@ def schedule_reminder(
     task = asyncio.create_task(delayed_reminder(delay, bot, creditor, users, debts))
     reminder_tasks.add(task)
     task.add_done_callback(reminder_tasks.discard)
+
+
+async def cancel_reminders() -> None:
+    tasks = tuple(reminder_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    reminder_tasks.clear()
 
 
 async def notify_debtor(message: Message, debtor: dict[str, object], debt: dict[str, object]) -> bool:
@@ -231,14 +260,29 @@ async def create_debts(
     currency: str,
     debts: DebtRepository,
 ) -> tuple[list[dict[str, object]], int]:
-    created: list[dict[str, object]] = []
-    undelivered = 0
-    for recipient, amount in zip(recipients, amounts, strict=True):
-        debt = await debts.create_debt(recipient["id"], creditor["id"], amount, currency)
-        created.append(debt)
-        if not await notify_debtor(message, recipient, debt):
-            undelivered += 1
-    return created, undelivered
+    batch_creator = getattr(debts, "create_many", None)
+    if batch_creator is not None:
+        created = await batch_creator(
+            [recipient["id"] for recipient in recipients], creditor["id"], amounts, currency
+        )
+    else:
+        created = await asyncio.gather(
+            *(
+                debts.create_debt(recipient["id"], creditor["id"], amount, currency)
+                for recipient, amount in zip(recipients, amounts, strict=True)
+            )
+        )
+
+    semaphore = asyncio.Semaphore(DELIVERY_CONCURRENCY)
+
+    async def notify(recipient: dict[str, object], debt: dict[str, object]) -> bool:
+        async with semaphore:
+            return await notify_debtor(message, recipient, debt)
+
+    delivered = await asyncio.gather(
+        *(notify(recipient, debt) for recipient, debt in zip(recipients, created, strict=True))
+    )
+    return created, sum(not result for result in delivered)
 
 
 async def send_group_confirmations(
@@ -270,11 +314,8 @@ async def resolve_group_recipients(
 ) -> list[dict[str, object]]:
     if all_members:
         member_rows = await groups.get_members(message.chat.id, creditor["id"])
-        recipients = []
-        for member in member_rows:
-            user = await users.find_by_id(member["user_id"])
-            if user:
-                recipients.append(user)
+        members = await find_users_by_ids(users, [member["user_id"] for member in member_rows])
+        recipients = [members[member["user_id"]] for member in member_rows if member["user_id"] in members]
     else:
         recipients = await users.find_targets(targets)
         if len(recipients) != len(targets):
@@ -380,8 +421,9 @@ async def send_sent_debts(message: Message, users: UserRepository, debts: DebtRe
     if not unpaid:
         await message.answer("🎉 У вас нет отправленных непогашенных долгов!")
         return
+    debtors = await find_users_by_ids(users, [debt["debtor_id"] for debt in unpaid])
     for debt in unpaid:
-        debtor = await users.find_by_id(debt["debtor_id"])
+        debtor = debtors.get(debt["debtor_id"])
         label = creditor_label(debtor) if debtor else "пользователю"
         await message.answer(
             f"📤 Ты отправил долг {debt['amount']} {debt['currency']} {label}",
@@ -483,20 +525,6 @@ async def command_delegka(
 @router.message(Command("help"), F.chat.type.in_(GROUP_TYPES))
 async def command_help(message: Message) -> None:
     await message.answer(GROUP_HELP_TEXT)
-
-
-@router.message(F.chat.type.in_(GROUP_TYPES))
-async def track_group_message(
-    message: Message,
-    users: UserRepository,
-    groups: GroupMemberRepository,
-) -> None:
-    """Register a known user after any otherwise unhandled group message."""
-    if message.from_user is None:
-        return
-    user = await users.find_by_telegram_id(message.from_user.id)
-    if user:
-        await groups.upsert(message.chat.id, user["id"])
 
 
 @router.callback_query(F.data.startswith("pay:"))
