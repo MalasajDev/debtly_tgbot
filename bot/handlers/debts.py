@@ -29,7 +29,11 @@ logger = structlog.get_logger()
 GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
 REMINDER_DELAYS = {1800: "30 минут", 3600: "1 час", 86400: "1 день", 259200: "3 дня"}
 DELIVERY_CONCURRENCY = 10
+IDEMPOTENCY_CACHE_LIMIT = 4096
+TELEGRAM_MESSAGE_LIMIT = 4096
 reminder_tasks: set[asyncio.Task[None]] = set()
+processed_group_updates: dict[tuple[int, int, str], None] = {}
+processed_reminder_callbacks: dict[str, None] = {}
 GROUP_HELP_TEXT = "\n".join(
     [
         "Доступные команды:",
@@ -48,6 +52,41 @@ class DebtInput(StatesGroup):
 
 async def restore_menu(message: Message, text: str) -> None:
     await message.answer(text, reply_markup=MENU_KEYBOARD)
+
+
+def split_telegram_text(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit + 1)
+        if split_at <= 0:
+            split_at = limit
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:]
+        if remaining.startswith("\n"):
+            remaining = remaining[1:]
+    if remaining or not chunks:
+        chunks.append(remaining)
+    return chunks
+
+
+def remember_once(cache: dict[object, None], key: object) -> bool:
+    if key in cache:
+        return False
+    if len(cache) >= IDEMPOTENCY_CACHE_LIMIT:
+        cache.pop(next(iter(cache)))
+    cache[key] = None
+    return True
+
+
+def claim_group_update(message: Message, operation: str) -> bool:
+    message_id = getattr(message, "message_id", None)
+    if message_id is None:
+        return True
+    return remember_once(
+        processed_group_updates,
+        (int(message.chat.id), int(message_id), operation),
+    )
 
 
 async def find_users_by_ids(
@@ -83,9 +122,16 @@ async def send_debt_list(
         label = f"@{creditor['username']}" if creditor and creditor.get("username") else "пользователя"
         lines.append(f"• {debt['amount']} {debt['currency']} от {label}")
     lines.append("\n💰 Итого: " + ", ".join(f"{total} {currency}" for currency, total in totals.items()))
-    await message.answer(
-        "\n".join(lines), reply_markup=payment_debts_keyboard() if with_payment_button else None
-    )
+    chunks = split_telegram_text("\n".join(lines))
+    for index, chunk in enumerate(chunks):
+        await message.answer(
+            chunk,
+            reply_markup=(
+                payment_debts_keyboard()
+                if with_payment_button and index == len(chunks) - 1
+                else None
+            ),
+        )
 
 
 def creditor_label(creditor: dict[str, object]) -> str:
@@ -195,10 +241,11 @@ async def send_reminders_for_creditor(
             return False
         try:
             async with semaphore:
-                await bot.send_message(
-                    chat_id=int(debtor["telegram_id"]),
-                    text=format_reminder_text(creditor, debtor_debts),
-                )
+                for chunk in split_telegram_text(format_reminder_text(creditor, debtor_debts)):
+                    await bot.send_message(
+                        chat_id=int(debtor["telegram_id"]),
+                        text=chunk,
+                    )
         except TelegramAPIError:
             logger.warning("reminder_delivery_failed", debtor_telegram_id=debtor["telegram_id"])
             return False
@@ -293,11 +340,17 @@ async def send_group_confirmations(
 ) -> None:
     for recipient, debt in zip(recipients, created, strict=True):
         label = f"@{recipient['username']}" if recipient.get("username") else str(recipient.get("phone", "пользователя"))
-        await message.bot.send_message(
-            chat_id=int(creditor["telegram_id"]),
-            text=f"✅ Долг на {label} успешно записан",
-            reply_markup=payment_keyboard(debt["id"]),
-        )
+        try:
+            await message.bot.send_message(
+                chat_id=int(creditor["telegram_id"]),
+                text=f"✅ Долг на {label} успешно записан",
+                reply_markup=payment_keyboard(debt["id"]),
+            )
+        except TelegramAPIError:
+            logger.warning(
+                "group_confirmation_failed",
+                creditor_telegram_id=creditor["telegram_id"],
+            )
 
 
 def format_group_debt_summary(created_count: int, undelivered_count: int) -> str:
@@ -395,7 +448,9 @@ async def record_debt(message: Message, state: FSMContext, users: UserRepository
         f"✅ Долг на {recipient_label} успешно записан",
         reply_markup=payment_keyboard(debt["id"]),
     )
-    await notify_debtor(message, debtor, debt)
+    delivered = await notify_debtor(message, debtor, debt)
+    if not delivered:
+        await message.answer("⚠️ Долг записан, но уведомление должнику не доставлено.")
     await message.answer("🏠 Главное меню", reply_markup=MENU_KEYBOARD)
 
 
@@ -479,6 +534,8 @@ async def command_new_debt(
     if person is None or not command.args:
         await message.answer("⚠️ Формат: /newdebt 200грн all или /newdebt 200грн @vasya123 @petya987")
         return
+    if not claim_group_update(message, "newdebt"):
+        return
     creditor = await users.find_by_telegram_id(person.id)
     if creditor is None:
         await message.answer("⚠️ Сначала зарегистрируйтесь через /start.")
@@ -505,6 +562,8 @@ async def command_delegka(
     person = message.from_user
     if person is None or not command.args:
         await message.answer("⚠️ Формат: /delegka 1000грн all или /delegka 1000грн @vasya123 @vlad333")
+        return
+    if not claim_group_update(message, "delegka"):
         return
     creditor = await users.find_by_telegram_id(person.id)
     if creditor is None:
@@ -546,8 +605,14 @@ async def pay_debt(callback: CallbackQuery, users: UserRepository, debts: DebtRe
         return
     await callback.answer("✅ Долг погашен!")
     if callback.message:
-        await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer("✅ Долг отмечен как погашенный.")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramAPIError:
+            logger.warning("payment_message_edit_failed", debt_id=str(debt_id))
+        try:
+            await callback.message.answer("✅ Долг отмечен как погашенный.")
+        except TelegramAPIError:
+            logger.warning("payment_confirmation_failed", debt_id=str(debt_id))
     debtor = await users.find_by_id(debt["debtor_id"])
     if debtor:
         try:
@@ -576,6 +641,10 @@ async def schedule_debt_reminder(callback: CallbackQuery, users: UserRepository,
     creditor = await users.find_by_telegram_id(callback.from_user.id)
     if creditor is None:
         await callback.answer("⚠️ Сначала отправьте /start.", show_alert=True)
+        return
+    callback_id = getattr(callback, "id", None)
+    if callback_id is not None and not remember_once(processed_reminder_callbacks, str(callback_id)):
+        await callback.answer("✅ Напоминание уже запланировано.")
         return
     schedule_reminder(delay, callback.bot, creditor, users, debts)
     await callback.answer("✅ Напоминание запланировано.")

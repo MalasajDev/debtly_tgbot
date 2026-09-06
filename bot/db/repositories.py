@@ -91,7 +91,7 @@ class GroupMemberRepository:
         self._database = database
 
     async def upsert(self, chat_id: int, user_id: object) -> None:
-        record = {"chat_id": chat_id, "user_id": user_id, "created_at": datetime.now(UTC)}
+        record = {"id": uuid4(), "chat_id": chat_id, "user_id": user_id, "created_at": datetime.now(UTC)}
         table = await self._database.get_table("group_members")
         statement = insert(table).values(record).on_conflict_do_nothing(
             index_elements=["chat_id", "user_id"]

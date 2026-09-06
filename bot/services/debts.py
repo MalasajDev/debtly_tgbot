@@ -39,6 +39,18 @@ GROUP_DEBT_PATTERN = re.compile(
     r"^\s*(?P<amount>\d+(?:[.,]\d+)?)\s*(?P<currency>[^\s@+\d]+)(?:\s+(?P<targets>.+?))?\s*$"
 )
 
+MAX_DEBT_AMOUNT = Decimal("9999999999.99")
+MAX_CURRENCY_LENGTH = 16
+
+
+def validate_debt_values(amount: Decimal, currency: str) -> None:
+    if amount <= 0 or amount > MAX_DEBT_AMOUNT:
+        raise DebtInputError("amount is outside database limits")
+    if amount != amount.quantize(Decimal("0.01")):
+        raise DebtInputError("amount must have at most two decimal places")
+    if not currency or len(currency) > MAX_CURRENCY_LENGTH:
+        raise DebtInputError("currency is outside database limits")
+
 
 def parse_debt_input(text: str) -> ParsedDebt:
     match = DEBT_INPUT_PATTERN.fullmatch(text)
@@ -50,8 +62,7 @@ def parse_debt_input(text: str) -> ParsedDebt:
     except InvalidOperation as error:
         raise DebtInputError("invalid amount") from error
 
-    if amount <= 0:
-        raise DebtInputError("amount must be positive")
+    validate_debt_values(amount, match["currency"])
 
     target = match["target"]
     identifier = normalize_phone(target) if target.startswith("+") else target[1:].lower()
@@ -77,8 +88,7 @@ def parse_group_debt(text: str) -> ParsedGroupDebt:
     if match is None:
         raise DebtInputError("invalid group debt format")
     amount = Decimal(match["amount"].replace(",", "."))
-    if amount <= 0:
-        raise DebtInputError("amount must be positive")
+    validate_debt_values(amount, match["currency"])
     if match["targets"] is None:
         return ParsedGroupDebt(amount, match["currency"], True, ())
     raw_targets = match["targets"].split()
@@ -102,6 +112,8 @@ def split_amount(amount: Decimal, recipients_count: int) -> list[Decimal]:
         raise DebtInputError("recipients count must be positive")
     minor_units = int((amount * 100).quantize(Decimal("1")))
     base, remainder = divmod(minor_units, recipients_count)
+    if base <= 0:
+        raise DebtInputError("amount is too small for every recipient")
     return [Decimal(base + (index < remainder)) / 100 for index in range(recipients_count)]
 
 

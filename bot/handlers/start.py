@@ -64,6 +64,9 @@ async def begin_registration(callback: CallbackQuery, state: FSMContext) -> None
 @router.message(Registration.waiting_for_name, F.text)
 async def receive_registration_name(message: Message, state: FSMContext) -> None:
     display_name = message.text.strip()
+    if len(display_name) > 255:
+        await message.answer("⚠️ Имя не должно превышать 255 символов. Укажите ваше имя:")
+        return
     if not display_name:
         await message.answer("⚠️ Имя не должно быть пустым. Укажите ваше имя:")
         return
@@ -79,6 +82,9 @@ async def receive_registration_card(
     person = message.from_user
     card_number = message.text.strip()
     if person is None:
+        return
+    if len(card_number) > 64:
+        await message.answer("⚠️ Номер карты не должен превышать 64 символа. Укажите номер карты:")
         return
     if not card_number:
         await message.answer("⚠️ Номер карты не должен быть пустым. Укажите номер карты:")

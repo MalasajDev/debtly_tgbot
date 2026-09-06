@@ -63,12 +63,54 @@ async def create_database(database_url: str) -> DatabaseManager:
     await database.create_table(
         "group_members",
         [
-            {"name": "chat_id", "type": BigInteger, "options": {"primary_key": True}},
-            {"name": "user_id", "type": UUID(as_uuid=True), "options": {"primary_key": True}},
+            {"name": "id", "type": UUID(as_uuid=True), "options": {"primary_key": True}},
+            {"name": "chat_id", "type": BigInteger, "options": {"nullable": False, "index": True}},
+            {"name": "user_id", "type": UUID(as_uuid=True), "options": {"nullable": False, "index": True}},
             {"name": "created_at", "type": DateTime(timezone=True), "options": {"nullable": False}},
         ],
     )
     async with database.engine.begin() as connection:
+        await connection.execute(text("ALTER TABLE group_members ADD COLUMN IF NOT EXISTS id UUID"))
+        await connection.execute(text("UPDATE group_members SET id = gen_random_uuid() WHERE id IS NULL"))
+        await connection.execute(text("ALTER TABLE group_members ALTER COLUMN id SET DEFAULT gen_random_uuid()"))
+        await connection.execute(text("ALTER TABLE group_members ALTER COLUMN id SET NOT NULL"))
+        await connection.execute(
+            text(
+                """
+                DO $$
+                DECLARE
+                    primary_key_definition TEXT;
+                BEGIN
+                    SELECT pg_get_constraintdef(oid)
+                    INTO primary_key_definition
+                    FROM pg_constraint
+                    WHERE conrelid = 'group_members'::regclass AND contype = 'p';
+
+                    IF primary_key_definition IS NOT NULL
+                       AND primary_key_definition <> 'PRIMARY KEY (id)' THEN
+                        ALTER TABLE group_members DROP CONSTRAINT group_members_pkey;
+                    END IF;
+
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'group_members'::regclass AND contype = 'p'
+                    ) THEN
+                        ALTER TABLE group_members
+                        ADD CONSTRAINT group_members_pkey PRIMARY KEY (id);
+                    END IF;
+
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'group_members'::regclass
+                          AND conname = 'group_members_chat_id_user_id_key'
+                    ) THEN
+                        ALTER TABLE group_members
+                        ADD CONSTRAINT group_members_chat_id_user_id_key UNIQUE (chat_id, user_id);
+                    END IF;
+                END $$;
+                """
+            )
+        )
         await connection.execute(
             text("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(16) UNIQUE")
         )

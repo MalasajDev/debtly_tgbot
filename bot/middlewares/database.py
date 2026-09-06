@@ -33,9 +33,17 @@ class DatabaseMiddleware(BaseMiddleware):
             user_id = self._user_ids.get(telegram_id)
             if user_id is None:
                 user = await self._users.find_by_telegram_id(telegram_id)
-                if user:
-                    user_id = user["id"]
-                    self._remember(self._user_ids, telegram_id, user_id, USER_CACHE_LIMIT)
+                if user is None:
+                    name = " ".join(
+                        filter(None, [event.from_user.first_name, event.from_user.last_name])
+                    )
+                    user = await self._users.upsert_user(
+                        telegram_id,
+                        name or event.from_user.full_name,
+                        event.from_user.username,
+                    )
+                user_id = user["id"]
+                self._remember(self._user_ids, telegram_id, user_id, USER_CACHE_LIMIT)
             membership = (event.chat.id, user_id)
             if user_id is not None and membership not in self._memberships:
                 await self._groups.upsert(event.chat.id, user_id)
